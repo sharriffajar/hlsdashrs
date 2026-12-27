@@ -180,14 +180,33 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn advance_ascii_no_newline(&mut self, len: usize) {
+        self.pos += len;
+        self.col += len;
+    }
+
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.advance_byte();
-            } else {
-                break;
+        let bytes = self.bytes;
+        let mut pos = self.pos;
+        let mut line = self.line;
+        let mut col = self.col;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b' ' | b'\t' | b'\r' => {
+                    pos += 1;
+                    col += 1;
+                }
+                b'\n' => {
+                    pos += 1;
+                    line += 1;
+                    col = 1;
+                }
+                _ => break,
             }
         }
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
     }
 
     fn err(&self, kind: ErrorKind, msg: impl Into<String>) -> Error {
@@ -196,17 +215,21 @@ impl<'a> Parser<'a> {
 
     fn parse_name(&mut self) -> Result<&'a str> {
         let start = self.pos;
-        while let Some(b) = self.peek() {
+        let bytes = self.bytes;
+        let mut pos = start;
+        while pos < bytes.len() {
+            let b = bytes[pos];
             if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':') || b >= 0x80 {
-                self.advance_byte();
+                pos += 1;
             } else {
                 break;
             }
         }
-        if self.pos == start {
+        if pos == start {
             return Err(self.err(ErrorKind::Syntax, "expected XML name"));
         }
-        Ok(&self.src[start..self.pos])
+        self.advance_ascii_no_newline(pos - start);
+        Ok(&self.src[start..pos])
     }
 
     fn skip_comment(&mut self) -> Result<()> {
@@ -276,6 +299,12 @@ impl<'a> Parser<'a> {
                         format!("invalid hex entity &{raw};"),
                     )
                 })?;
+                if code == 0 {
+                    return Err(self.err(
+                        ErrorKind::InvalidValue,
+                        format!("null character reference &{raw}; is forbidden"),
+                    ));
+                }
                 char::from_u32(code).ok_or_else(|| {
                     self.err(
                         ErrorKind::InvalidValue,
@@ -291,6 +320,12 @@ impl<'a> Parser<'a> {
                         format!("invalid numeric entity &{raw};"),
                     )
                 })?;
+                if code == 0 {
+                    return Err(self.err(
+                        ErrorKind::InvalidValue,
+                        format!("null character reference &{raw}; is forbidden"),
+                    ));
+                }
                 char::from_u32(code).ok_or_else(|| {
                     self.err(
                         ErrorKind::InvalidValue,
@@ -306,7 +341,7 @@ impl<'a> Parser<'a> {
     }
 
     fn decode_slice(&mut self, raw: &str) -> Result<String> {
-        if !raw.contains('&') {
+        if !raw.as_bytes().contains(&b'&') {
             self.charge_decoded(raw.len())?;
             if raw.len() > self.limits.max_value_bytes {
                 return Err(self.err(
@@ -356,14 +391,30 @@ impl<'a> Parser<'a> {
             .filter(|b| *b == b'"' || *b == b'\'')
             .ok_or_else(|| self.err(ErrorKind::Syntax, "expected quoted attribute value"))?;
         let start = self.pos;
-        while let Some(b) = self.peek() {
+        let bytes = self.bytes;
+        let mut pos = start;
+        let mut line = self.line;
+        let mut col = self.col;
+        while pos < bytes.len() {
+            let b = bytes[pos];
             if b == quote {
-                let raw = &self.src[start..self.pos];
-                self.advance_byte();
+                let raw = &self.src[start..pos];
+                self.pos = pos + 1;
+                self.line = line;
+                self.col = col + 1;
                 return self.decode_slice(raw);
             }
-            self.advance_byte();
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+            pos += 1;
         }
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
         Err(self.err(ErrorKind::Syntax, "unterminated XML attribute value"))
     }
 
@@ -489,13 +540,34 @@ impl<'a> Parser<'a> {
             }
 
             let start = self.pos;
-            while let Some(b) = self.peek() {
+            let bytes = self.bytes;
+            let mut pos = start;
+            let mut line = self.line;
+            let mut col = self.col;
+            let mut only_ws = true;
+            while pos < bytes.len() {
+                let b = bytes[pos];
                 if b == b'<' {
                     break;
                 }
-                self.advance_byte();
+                if b == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    if !matches!(b, b' ' | b'\t' | b'\r') {
+                        only_ws = false;
+                    }
+                    col += 1;
+                }
+                pos += 1;
             }
-            let raw = &self.src[start..self.pos];
+            self.pos = pos;
+            self.line = line;
+            self.col = col;
+            if only_ws {
+                continue;
+            }
+            let raw = &self.src[start..pos];
             let decoded = self.decode_slice(raw)?;
             if !decoded.trim().is_empty() {
                 if text.len().saturating_add(decoded.len()) > self.limits.max_value_bytes {
@@ -605,5 +677,30 @@ mod tests {
         let root = parse_xml(doc, XmlLimits::default()).unwrap();
         assert_eq!(root.attr("note"), Some("a&b \"c\""));
         assert_eq!(root.text, "hello <world> & raw");
+    }
+
+    #[test]
+    fn decodes_numeric_char_refs_and_skips_comments() {
+        let doc = r#"<!-- header --><MPD a="&#x27;&#60;ok&#x3e;"><!-- mid -->hi&#x20;&#33;</MPD><!-- tail -->"#;
+        let root = parse_xml(doc, XmlLimits::default()).unwrap();
+        assert_eq!(root.attr("a"), Some("'<ok>"));
+        assert_eq!(root.text, "hi !");
+    }
+
+    #[test]
+    fn rejects_null_and_surrogate_char_refs() {
+        for bad in [
+            "<MPD>&#0;</MPD>",
+            "<MPD>&#x0;</MPD>",
+            "<MPD>&#xD800;</MPD>",
+            "<MPD>&#x110000;</MPD>",
+        ] {
+            let err = parse_xml(bad, XmlLimits::default()).unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::InvalidValue,
+                "expected error for {bad}"
+            );
+        }
     }
 }

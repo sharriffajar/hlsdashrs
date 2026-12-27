@@ -217,6 +217,7 @@ mod tests {
         assert!((parse_iso8601_duration("P1DT2H").unwrap() - 93_600.0).abs() < 1e-9);
         assert!((parse_iso8601_duration("PT5M").unwrap() - 300.0).abs() < 1e-9);
         assert!((parse_iso8601_duration("PT2,5S").unwrap() - 2.5).abs() < 1e-9);
+        assert!((parse_iso8601_duration("P1DT2H3M4.567S").unwrap() - 93_784.567).abs() < 1e-6);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! discontinuities, and LL-HLS metadata (`EXT-X-SERVER-CONTROL`, `EXT-X-PART-INF`,
 //! `EXT-X-PART`).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::error::{Error, ErrorKind, Result};
@@ -583,13 +584,33 @@ fn write_part(out: &mut String, part: &HlsPart) {
     out.push('\n');
 }
 
-/// Parses an RFC 8216 attribute list (`KEY=VAL,KEY2="a,b"`), properly preserving
-/// commas and escaped characters inside double-quoted strings.
-pub fn parse_attribute_list(
+fn trim_ascii_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    if start == 0 && end == bytes.len() {
+        s
+    } else {
+        let slice = &s[start..end];
+        if slice.is_ascii() {
+            slice
+        } else {
+            slice.trim()
+        }
+    }
+}
+
+fn parse_attribute_list_borrowed(
     input: &str,
     line: usize,
     max_attributes: usize,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(&str, Cow<'_, str>)>> {
     let mut attrs = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -620,7 +641,7 @@ pub fn parse_attribute_list(
                 format!("expected '=' in HLS attribute list: {input}"),
             ));
         }
-        let key = input[key_start..i].trim().to_string();
+        let key = trim_ascii_ws(&input[key_start..i]);
         if key.is_empty() {
             return Err(Error::at_line(
                 ErrorKind::Syntax,
@@ -632,64 +653,124 @@ pub fn parse_attribute_list(
 
         let val = if i < bytes.len() && bytes[i] == b'"' {
             i += 1; // skip opening '"'
-            let mut buf = String::new();
+            let val_start = i;
+            let mut has_escape = false;
             let mut closed = false;
             while i < bytes.len() {
-                let ch = input[i..].chars().next().ok_or_else(|| {
-                    Error::at_line(
+                let b = bytes[i];
+                if b == b'\\' {
+                    has_escape = true;
+                    break;
+                }
+                if b == b'"' {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            let cow = if !has_escape {
+                if !closed {
+                    return Err(Error::at_line(
                         ErrorKind::Syntax,
                         line,
-                        "unexpected end of quoted attribute",
-                    )
-                })?;
-                i += ch.len_utf8();
-                if ch == '\\' && i < bytes.len() {
-                    let next = input[i..].chars().next().ok_or_else(|| {
+                        format!("unterminated quoted string for attribute '{key}'"),
+                    ));
+                }
+                let s = &input[val_start..i];
+                i += 1; // skip closing '"'
+                Cow::Borrowed(s)
+            } else {
+                let mut buf = String::with_capacity(bytes.len() - val_start);
+                buf.push_str(&input[val_start..i]);
+                while i < bytes.len() {
+                    let ch = input[i..].chars().next().ok_or_else(|| {
                         Error::at_line(
                             ErrorKind::Syntax,
                             line,
-                            "dangling escape in quoted attribute",
+                            "unexpected end of quoted attribute",
                         )
                     })?;
-                    i += next.len_utf8();
-                    buf.push(next);
-                } else if ch == '"' {
-                    closed = true;
-                    break;
-                } else {
-                    buf.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' {
+                        let next = input[i..].chars().next().ok_or_else(|| {
+                            Error::at_line(
+                                ErrorKind::Syntax,
+                                line,
+                                "dangling escape in quoted attribute",
+                            )
+                        })?;
+                        i += next.len_utf8();
+                        buf.push(next);
+                    } else if ch == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        buf.push(ch);
+                    }
                 }
+                if !closed {
+                    return Err(Error::at_line(
+                        ErrorKind::Syntax,
+                        line,
+                        format!("unterminated quoted string for attribute '{key}'"),
+                    ));
+                }
+                Cow::Owned(buf)
+            };
+
+            // Require optional whitespace followed by ',' or end-of-line after closing quote.
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
             }
-            if !closed {
-                return Err(Error::at_line(
-                    ErrorKind::Syntax,
-                    line,
-                    format!("unterminated quoted string for attribute '{key}'"),
-                ));
+            if i < bytes.len() {
+                if bytes[i] != b',' {
+                    return Err(Error::at_line(
+                        ErrorKind::Syntax,
+                        line,
+                        format!("unexpected character after quoted value for attribute '{key}'"),
+                    ));
+                }
+                i += 1; // skip ','
             }
-            buf
+            cow
         } else {
             let val_start = i;
             while i < bytes.len() && bytes[i] != b',' {
                 i += 1;
             }
-            input[val_start..i].trim().to_string()
+            let s = trim_ascii_ws(&input[val_start..i]);
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            }
+            Cow::Borrowed(s)
         };
 
         attrs.push((key, val));
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-        }
     }
 
     Ok(attrs)
 }
 
-fn find_attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+/// Parses an RFC 8216 attribute list (`KEY=VAL,KEY2="a,b"`), properly preserving
+/// commas and escaped characters inside double-quoted strings.
+pub fn parse_attribute_list(
+    input: &str,
+    line: usize,
+    max_attributes: usize,
+) -> Result<Vec<(String, String)>> {
+    parse_attribute_list_borrowed(input, line, max_attributes).map(|attrs| {
+        attrs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_owned()))
+            .collect()
+    })
+}
+
+fn find_attr<'a>(attrs: &'a [(&'a str, Cow<'a, str>)], key: &str) -> Option<&'a str> {
     attrs
         .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.as_ref())
 }
 
 fn parse_resolution(s: &str, line: usize) -> Result<HlsResolution> {
@@ -760,7 +841,7 @@ fn parse_u64(s: &str, line: usize, key: &str) -> Result<u64> {
     })
 }
 
-fn parse_part(attrs: &[(String, String)], line: usize) -> Result<HlsPart> {
+fn parse_part(attrs: &[(&str, Cow<'_, str>)], line: usize) -> Result<HlsPart> {
     let duration = find_attr(attrs, "DURATION").ok_or_else(|| {
         Error::at_line(ErrorKind::MissingField, line, "EXT-X-PART missing DURATION")
     })?;
@@ -903,8 +984,82 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
                 "HLS line length exceeds limit",
             ));
         }
-        let line = raw.trim();
+        let line = trim_ascii_ws(raw);
         if line.is_empty() {
+            continue;
+        }
+
+        if !line.starts_with('#') {
+            if let Some(mut var) = pending_variant.take() {
+                var.uri = line.to_string();
+                variants.push(var);
+            } else if let Some((duration, title, seg_line)) = pending_extinf.take() {
+                if segments.len() >= limits.max_items {
+                    return Err(Error::at_line(
+                        ErrorKind::LimitExceeded,
+                        line_no,
+                        "too many HLS segments",
+                    ));
+                }
+                let mut byte_range = pending_byte_range.take();
+                if let Some(ref mut br) = byte_range {
+                    if br.offset.is_none() {
+                        if let Some(prev) = segments.last() {
+                            if prev.uri == line {
+                                if let Some(prev_br) = prev.byte_range {
+                                    if let Some(prev_off) = prev_br.offset {
+                                        br.offset =
+                                            Some(prev_off.checked_add(prev_br.length).ok_or_else(
+                                                || {
+                                                    Error::at_line(
+                                                        ErrorKind::InvalidValue,
+                                                        line_no,
+                                                        "BYTERANGE offset overflow",
+                                                    )
+                                                },
+                                            )?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                segments.push(HlsSegment {
+                    duration,
+                    title,
+                    uri: line.to_string(),
+                    byte_range,
+                    discontinuity: std::mem::take(&mut pending_discontinuity),
+                    map: current_map.clone(),
+                    key: current_key.clone(),
+                    program_date_time: pending_pdt.take(),
+                    gap: std::mem::take(&mut pending_gap),
+                    parts: std::mem::take(&mut pending_parts),
+                    line: seg_line,
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            is_media = true;
+            if segments.is_empty() {
+                let est = (trimmed.len() / 24).clamp(1, limits.max_items);
+                segments.reserve(est);
+            }
+            let (dur_s, title_s) = match rest.split_once(',') {
+                Some((d, t)) => (
+                    d,
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    },
+                ),
+                None => (rest, None),
+            };
+            let duration = parse_f64_finite(dur_s, line_no, "EXTINF")?;
+            pending_extinf = Some((duration, title_s, line_no));
             continue;
         }
 
@@ -928,7 +1083,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
                     "too many EXT-X-MEDIA entries",
                 ));
             }
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let mtype = find_attr(&attrs, "TYPE").ok_or_else(|| {
                 Error::at_line(ErrorKind::MissingField, line_no, "EXT-X-MEDIA missing TYPE")
             })?;
@@ -982,7 +1137,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
                     "too many variants",
                 ));
             }
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let bw_s = find_attr(&attrs, "BANDWIDTH").ok_or_else(|| {
                 Error::at_line(
                     ErrorKind::MissingField,
@@ -1026,7 +1181,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
                     "too many I-frame variants",
                 ));
             }
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let bw_s = find_attr(&attrs, "BANDWIDTH").ok_or_else(|| {
                 Error::at_line(
                     ErrorKind::MissingField,
@@ -1104,7 +1259,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
             pending_byte_range = Some(HlsByteRange::parse(rest, line_no)?);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             is_media = true;
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let uri = find_attr(&attrs, "URI")
                 .ok_or_else(|| {
                     Error::at_line(ErrorKind::MissingField, line_no, "EXT-X-MAP missing URI")
@@ -1117,7 +1272,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
             current_map = Some(HlsMap { uri, byte_range });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             is_media = true;
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let method = find_attr(&attrs, "METHOD")
                 .ok_or_else(|| {
                     Error::at_line(ErrorKind::MissingField, line_no, "EXT-X-KEY missing METHOD")
@@ -1132,7 +1287,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-SERVER-CONTROL:") {
             is_media = true;
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             server_control = Some(HlsServerControl {
                 can_skip_until: match find_attr(&attrs, "CAN-SKIP-UNTIL") {
                     Some(v) => Some(parse_f64_finite(v, line_no, "CAN-SKIP-UNTIL")?),
@@ -1157,7 +1312,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-PART-INF:") {
             is_media = true;
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             let pt = find_attr(&attrs, "PART-TARGET").ok_or_else(|| {
                 Error::at_line(
                     ErrorKind::MissingField,
@@ -1170,7 +1325,7 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-PART:") {
             is_media = true;
-            let attrs = parse_attribute_list(rest, line_no, limits.max_attributes)?;
+            let attrs = parse_attribute_list_borrowed(rest, line_no, limits.max_attributes)?;
             if pending_parts.len() >= limits.max_items {
                 return Err(Error::at_line(
                     ErrorKind::LimitExceeded,
@@ -1179,47 +1334,8 @@ pub fn parse_hls_str(input: &str, limits: HlsLimits) -> Result<HlsPlaylist> {
                 ));
             }
             pending_parts.push(parse_part(&attrs, line_no)?);
-        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
-            is_media = true;
-            let (dur_s, title_s) = match rest.split_once(',') {
-                Some((d, t)) => (
-                    d,
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t.to_string())
-                    },
-                ),
-                None => (rest, None),
-            };
-            let duration = parse_f64_finite(dur_s, line_no, "EXTINF")?;
-            pending_extinf = Some((duration, title_s, line_no));
-        } else if line.starts_with('#') {
+        } else {
             // Ignore unknown/extension tags and comments per RFC 8216 forward-compat rules.
-        } else if let Some(mut var) = pending_variant.take() {
-            var.uri = line.to_string();
-            variants.push(var);
-        } else if let Some((duration, title, seg_line)) = pending_extinf.take() {
-            if segments.len() >= limits.max_items {
-                return Err(Error::at_line(
-                    ErrorKind::LimitExceeded,
-                    line_no,
-                    "too many HLS segments",
-                ));
-            }
-            segments.push(HlsSegment {
-                duration,
-                title,
-                uri: line.to_string(),
-                byte_range: pending_byte_range.take(),
-                discontinuity: std::mem::take(&mut pending_discontinuity),
-                map: current_map.clone(),
-                key: current_key.clone(),
-                program_date_time: pending_pdt.take(),
-                gap: std::mem::take(&mut pending_gap),
-                parts: std::mem::take(&mut pending_parts),
-                line: seg_line,
-            });
         }
     }
 
@@ -1463,5 +1579,136 @@ seg0.m4s
         assert!((media.part_inf.unwrap().part_target - 0.5).abs() < 1e-6);
         assert_eq!(media.segments[0].parts.len(), 2);
         assert!(media.segments[0].parts[0].independent);
+    }
+
+    #[test]
+    fn quoted_attr_commas_equals_and_escaped_quotes() {
+        let attrs = parse_attribute_list(
+            r#"GROUP-ID="g=1,2",NAME="Say \"Hi\", ok\\now",URI="a.m3u8?k=v&x=1""#,
+            1,
+            16,
+        )
+        .unwrap();
+        assert_eq!(attrs[0], ("GROUP-ID".into(), "g=1,2".into()));
+        assert_eq!(attrs[1], ("NAME".into(), "Say \"Hi\", ok\\now".into()));
+        assert_eq!(attrs[2], ("URI".into(), "a.m3u8?k=v&x=1".into()));
+
+        // Trailing garbage after closing quote must fail.
+        assert!(parse_attribute_list(r#"NAME="ok"garbage,BANDWIDTH=100"#, 1, 16).is_err());
+        // Dangling escape / unterminated quote must fail.
+        assert!(parse_attribute_list(r#"NAME="unterminated\"#, 1, 16).is_err());
+        assert!(parse_attribute_list(r#"NAME="unterminated"#, 1, 16).is_err());
+    }
+
+    #[test]
+    fn byterange_offset_inheritance_and_overflow() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-TARGETDURATION:6
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:100@0
+big.ts
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:200
+big.ts
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:50
+big.ts
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:40
+other.ts
+#EXT-X-ENDLIST
+";
+        let HlsPlaylist::Media(media) = parse_hls_str(m3u8, HlsLimits::default()).unwrap() else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(media.segments[0].byte_range.unwrap().offset, Some(0));
+        assert_eq!(media.segments[1].byte_range.unwrap().offset, Some(100));
+        assert_eq!(media.segments[2].byte_range.unwrap().offset, Some(300));
+        // Different URI does not inherit from big.ts.
+        assert_eq!(media.segments[3].byte_range.unwrap().offset, None);
+
+        let overflow = format!(
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:10@{}\nbig.ts\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:5\nbig.ts\n",
+            u64::MAX
+        );
+        assert!(parse_hls_str(&overflow, HlsLimits::default()).is_err());
+    }
+
+    #[test]
+    fn discontinuity_and_key_rotation_round_trip() {
+        let m3u8 = "\u{feff}#EXTM3U\r\n\
+#EXT-X-VERSION:3\r\n\
+#EXT-X-TARGETDURATION:6\r\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/k1.bin\",IV=0x0001\r\n\
+#EXTINF:4.0,\r\n\
+s0.ts\r\n\
+#EXT-X-DISCONTINUITY\r\n\
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/k2.bin\",IV=0x0002\r\n\
+#EXTINF:4.0,\r\n\
+s1.ts\r\n\
+#EXT-X-KEY:METHOD=NONE\r\n\
+#EXTINF:4.0,\r\n\
+s2.ts\r\n\
+#EXT-X-ENDLIST\r\n";
+        let pl = parse_hls_str(m3u8, HlsLimits::default()).unwrap();
+        let HlsPlaylist::Media(media) = &pl else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(media.segments.len(), 3);
+        assert_eq!(
+            media.segments[0].key.as_ref().unwrap().uri.as_deref(),
+            Some("https://example.com/k1.bin")
+        );
+        assert!(media.segments[1].discontinuity);
+        assert_eq!(
+            media.segments[1].key.as_ref().unwrap().uri.as_deref(),
+            Some("https://example.com/k2.bin")
+        );
+        assert_eq!(media.segments[2].key.as_ref().unwrap().method, "NONE");
+
+        let emitted = pl.to_m3u8();
+        let HlsPlaylist::Media(rt) = parse_hls_str(&emitted, HlsLimits::default()).unwrap() else {
+            panic!("expected media playlist");
+        };
+        assert_eq!(rt.segments[0].key, media.segments[0].key);
+        assert!(rt.segments[1].discontinuity);
+        assert_eq!(rt.segments[1].key, media.segments[1].key);
+        assert_eq!(rt.segments[2].key, media.segments[2].key);
+    }
+
+    #[test]
+    fn rejects_nan_inf_negative_extinf_and_handles_huge_duration() {
+        for bad in ["NaN", "inf", "-inf", "-1.5"] {
+            let m3u8 = format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:{bad},\ns0.ts\n");
+            assert!(
+                parse_hls_str(&m3u8, HlsLimits::default()).is_err(),
+                "expected error for EXTINF:{bad}"
+            );
+        }
+        // Very large finite duration parses without panic.
+        let huge = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:1e20,\ns0.ts\n#EXT-X-ENDLIST\n";
+        let pl = parse_hls_str(huge, HlsLimits::default()).unwrap();
+        let issues = crate::validate::validate_hls_playlist(&pl);
+        assert!(issues
+            .iter()
+            .any(|i| i.code == "HLS_SEGMENT_EXCEEDS_TARGETDURATION"));
+    }
+
+    #[test]
+    fn rolling_live_packager_tracks_discontinuity_sequence() {
+        let mut pk = HlsPackager::live(4, 2);
+        pk.add_segment(4.0, "s0.ts").unwrap();
+        pk.mark_discontinuity().add_segment(4.0, "s1.ts").unwrap();
+        pk.add_segment(4.0, "s2.ts").unwrap();
+        // s0 evicted (no discontinuity)
+        assert_eq!(pk.playlist().media_sequence, 1);
+        assert_eq!(pk.playlist().discontinuity_sequence, None);
+        pk.add_segment(4.0, "s3.ts").unwrap();
+        // s1 evicted (had discontinuity)
+        assert_eq!(pk.playlist().media_sequence, 2);
+        assert_eq!(pk.playlist().discontinuity_sequence, Some(1));
+        assert_eq!(pk.playlist().segments[0].uri, "s2.ts");
     }
 }

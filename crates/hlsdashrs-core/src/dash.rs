@@ -598,7 +598,7 @@ pub fn parse_dash_bytes(bytes: &[u8], limits: XmlLimits) -> Result<Mpd> {
 
 /// Parses a DASH MPD XML string.
 pub fn parse_dash_str(input: &str, limits: XmlLimits) -> Result<Mpd> {
-    let root = parse_xml(input, limits)?;
+    let mut root = parse_xml(input, limits)?;
     if root.local_name() != "MPD" {
         return Err(Error::at_line(
             ErrorKind::MissingField,
@@ -607,7 +607,7 @@ pub fn parse_dash_str(input: &str, limits: XmlLimits) -> Result<Mpd> {
         ));
     }
 
-    let mpd_type = match root.attr("type") {
+    let mpd_type = match take_attr(&mut root, "type").as_deref() {
         Some("static") | None => MpdType::Static,
         Some("dynamic") => MpdType::Dynamic,
         Some(other) => {
@@ -623,23 +623,36 @@ pub fn parse_dash_str(input: &str, limits: XmlLimits) -> Result<Mpd> {
     let min_buffer_time = opt_duration(&root, "minBufferTime")?;
     let minimum_update_period = opt_duration(&root, "minimumUpdatePeriod")?;
 
-    let base_urls = collect_base_urls(&root);
+    let profiles = take_attr(&mut root, "profiles");
+    let availability_start_time = take_attr(&mut root, "availabilityStartTime");
+    let publish_time = take_attr(&mut root, "publishTime");
+
+    let mut base_urls = Vec::new();
     let mut periods = Vec::new();
-    for pel in root.children_named("Period") {
-        periods.push(parse_period(pel)?);
+    for child in root.children {
+        match child.local_name() {
+            "BaseURL" => base_urls.push(child.text.trim().to_string()),
+            "Period" => periods.push(parse_period(child)?),
+            _ => {}
+        }
     }
 
     Ok(Mpd {
         mpd_type,
-        profiles: root.attr("profiles").map(str::to_string),
+        profiles,
         media_presentation_duration,
         min_buffer_time,
         minimum_update_period,
-        availability_start_time: root.attr("availabilityStartTime").map(str::to_string),
-        publish_time: root.attr("publishTime").map(str::to_string),
+        availability_start_time,
+        publish_time,
         base_urls,
         periods,
     })
+}
+
+fn take_attr(el: &mut XmlElement, name: &str) -> Option<String> {
+    let idx = el.attrs.iter().position(|a| a.name == name)?;
+    Some(el.attrs.swap_remove(idx).value)
 }
 
 fn opt_duration(el: &XmlElement, attr: &str) -> Result<Option<f64>> {
@@ -691,128 +704,176 @@ fn opt_bool(el: &XmlElement, attr: &str) -> Result<Option<bool>> {
     }
 }
 
-fn collect_base_urls(el: &XmlElement) -> Vec<String> {
-    el.children_named("BaseURL")
-        .map(|b| b.text.trim().to_string())
-        .collect()
+fn take_content_protection(mut cp: XmlElement) -> Option<ContentProtection> {
+    let scheme_id_uri = take_attr(&mut cp, "schemeIdUri")?;
+    let default_kid =
+        take_attr(&mut cp, "cenc:default_KID").or_else(|| take_attr(&mut cp, "default_KID"));
+    Some(ContentProtection {
+        scheme_id_uri,
+        value: take_attr(&mut cp, "value"),
+        default_kid,
+    })
 }
 
-fn collect_content_protections(el: &XmlElement) -> Vec<ContentProtection> {
-    el.children_named("ContentProtection")
-        .filter_map(|cp| {
-            let scheme = cp.attr("schemeIdUri")?.to_string();
-            let default_kid = cp
-                .attr("cenc:default_KID")
-                .or_else(|| cp.attr("default_KID"))
-                .map(str::to_string);
-            Some(ContentProtection {
-                scheme_id_uri: scheme,
-                value: cp.attr("value").map(str::to_string),
-                default_kid,
-            })
-        })
-        .collect()
-}
-
-fn parse_period(el: &XmlElement) -> Result<Period> {
+fn parse_period(mut el: XmlElement) -> Result<Period> {
+    let start = opt_duration(&el, "start")?;
+    let duration = opt_duration(&el, "duration")?;
+    let id = take_attr(&mut el, "id");
+    let mut base_urls = Vec::new();
     let mut adaptation_sets = Vec::new();
-    for ael in el.children_named("AdaptationSet") {
-        adaptation_sets.push(parse_adaptation_set(ael)?);
+    for child in el.children {
+        match child.local_name() {
+            "BaseURL" => base_urls.push(child.text.trim().to_string()),
+            "AdaptationSet" => adaptation_sets.push(parse_adaptation_set(child)?),
+            _ => {}
+        }
     }
     Ok(Period {
-        id: el.attr("id").map(str::to_string),
-        start: opt_duration(el, "start")?,
-        duration: opt_duration(el, "duration")?,
-        base_urls: collect_base_urls(el),
+        id,
+        start,
+        duration,
+        base_urls,
         adaptation_sets,
     })
 }
 
-fn parse_adaptation_set(el: &XmlElement) -> Result<AdaptationSet> {
-    let segment_template = el
-        .child("SegmentTemplate")
-        .map(parse_segment_template)
-        .transpose()?;
-    let segment_list = el
-        .child("SegmentList")
-        .map(parse_segment_list)
-        .transpose()?;
+fn parse_adaptation_set(mut el: XmlElement) -> Result<AdaptationSet> {
+    let segment_alignment = opt_bool(&el, "segmentAlignment")?;
+    let start_with_sap = opt_u32(&el, "startWithSAP")?;
+    let max_width = opt_u32(&el, "maxWidth")?;
+    let max_height = opt_u32(&el, "maxHeight")?;
+    let id = take_attr(&mut el, "id");
+    let content_type = take_attr(&mut el, "contentType");
+    let mime_type = take_attr(&mut el, "mimeType");
+    let codecs = take_attr(&mut el, "codecs");
+    let lang = take_attr(&mut el, "lang");
+    let frame_rate = take_attr(&mut el, "frameRate");
+
+    let mut base_urls = Vec::new();
+    let mut content_protections = Vec::new();
+    let mut segment_template = None;
+    let mut segment_list = None;
     let mut representations = Vec::new();
-    for rel in el.children_named("Representation") {
-        representations.push(parse_representation(rel)?);
+    for child in el.children {
+        match child.local_name() {
+            "BaseURL" => base_urls.push(child.text.trim().to_string()),
+            "ContentProtection" => {
+                if let Some(cp) = take_content_protection(child) {
+                    content_protections.push(cp);
+                }
+            }
+            "SegmentTemplate" if segment_template.is_none() => {
+                segment_template = Some(parse_segment_template(child)?);
+            }
+            "SegmentList" if segment_list.is_none() => {
+                segment_list = Some(parse_segment_list(child)?);
+            }
+            "Representation" => representations.push(parse_representation(child)?),
+            _ => {}
+        }
     }
     Ok(AdaptationSet {
-        id: el.attr("id").map(str::to_string),
-        content_type: el.attr("contentType").map(str::to_string),
-        mime_type: el.attr("mimeType").map(str::to_string),
-        codecs: el.attr("codecs").map(str::to_string),
-        lang: el.attr("lang").map(str::to_string),
-        segment_alignment: opt_bool(el, "segmentAlignment")?,
-        start_with_sap: opt_u32(el, "startWithSAP")?,
-        max_width: opt_u32(el, "maxWidth")?,
-        max_height: opt_u32(el, "maxHeight")?,
-        frame_rate: el.attr("frameRate").map(str::to_string),
-        base_urls: collect_base_urls(el),
-        content_protections: collect_content_protections(el),
+        id,
+        content_type,
+        mime_type,
+        codecs,
+        lang,
+        segment_alignment,
+        start_with_sap,
+        max_width,
+        max_height,
+        frame_rate,
+        base_urls,
+        content_protections,
         segment_template,
         segment_list,
         representations,
     })
 }
 
-fn parse_representation(el: &XmlElement) -> Result<Representation> {
-    let id = el.attr("id").unwrap_or("").to_string();
-    let bandwidth = opt_u64(el, "bandwidth")?.unwrap_or(0);
-    let segment_template = el
-        .child("SegmentTemplate")
-        .map(parse_segment_template)
-        .transpose()?;
-    let segment_list = el
-        .child("SegmentList")
-        .map(parse_segment_list)
-        .transpose()?;
+fn parse_representation(mut el: XmlElement) -> Result<Representation> {
+    let bandwidth = opt_u64(&el, "bandwidth")?.unwrap_or(0);
+    let width = opt_u32(&el, "width")?;
+    let height = opt_u32(&el, "height")?;
+    let audio_sampling_rate = opt_u32(&el, "audioSamplingRate")?;
+    let id = take_attr(&mut el, "id").unwrap_or_default();
+    let mime_type = take_attr(&mut el, "mimeType");
+    let codecs = take_attr(&mut el, "codecs");
+    let frame_rate = take_attr(&mut el, "frameRate");
+
+    let mut base_urls = Vec::new();
+    let mut content_protections = Vec::new();
+    let mut segment_template = None;
+    let mut segment_list = None;
+    for child in el.children {
+        match child.local_name() {
+            "BaseURL" => base_urls.push(child.text.trim().to_string()),
+            "ContentProtection" => {
+                if let Some(cp) = take_content_protection(child) {
+                    content_protections.push(cp);
+                }
+            }
+            "SegmentTemplate" if segment_template.is_none() => {
+                segment_template = Some(parse_segment_template(child)?);
+            }
+            "SegmentList" if segment_list.is_none() => {
+                segment_list = Some(parse_segment_list(child)?);
+            }
+            _ => {}
+        }
+    }
     Ok(Representation {
         id,
         bandwidth,
-        mime_type: el.attr("mimeType").map(str::to_string),
-        codecs: el.attr("codecs").map(str::to_string),
-        width: opt_u32(el, "width")?,
-        height: opt_u32(el, "height")?,
-        frame_rate: el.attr("frameRate").map(str::to_string),
-        audio_sampling_rate: opt_u32(el, "audioSamplingRate")?,
-        base_urls: collect_base_urls(el),
-        content_protections: collect_content_protections(el),
+        mime_type,
+        codecs,
+        width,
+        height,
+        frame_rate,
+        audio_sampling_rate,
+        base_urls,
+        content_protections,
         segment_template,
         segment_list,
     })
 }
 
-fn parse_segment_template(el: &XmlElement) -> Result<SegmentTemplate> {
-    let segment_timeline = el
-        .child("SegmentTimeline")
-        .map(parse_segment_timeline)
-        .transpose()?;
+fn parse_segment_template(mut el: XmlElement) -> Result<SegmentTemplate> {
+    let timescale = opt_u64(&el, "timescale")?;
+    let duration = opt_u64(&el, "duration")?;
+    let start_number = opt_u64(&el, "startNumber")?;
+    let initialization = take_attr(&mut el, "initialization");
+    let media = take_attr(&mut el, "media");
+    let mut segment_timeline = None;
+    for child in el.children {
+        if child.local_name() == "SegmentTimeline" && segment_timeline.is_none() {
+            segment_timeline = Some(parse_segment_timeline(child)?);
+        }
+    }
     Ok(SegmentTemplate {
-        timescale: opt_u64(el, "timescale")?,
-        duration: opt_u64(el, "duration")?,
-        start_number: opt_u64(el, "startNumber")?,
-        initialization: el.attr("initialization").map(str::to_string),
-        media: el.attr("media").map(str::to_string),
+        timescale,
+        duration,
+        start_number,
+        initialization,
+        media,
         segment_timeline,
     })
 }
 
-fn parse_segment_timeline(el: &XmlElement) -> Result<SegmentTimeline> {
-    let mut entries = Vec::new();
-    for s in el.children_named("S") {
-        let d = opt_u64(s, "d")?.ok_or_else(|| {
+fn parse_segment_timeline(el: XmlElement) -> Result<SegmentTimeline> {
+    let mut entries = Vec::with_capacity(el.children.len());
+    for s in el.children {
+        if s.local_name() != "S" {
+            continue;
+        }
+        let d = opt_u64(&s, "d")?.ok_or_else(|| {
             Error::at_line(
                 ErrorKind::MissingField,
                 s.line,
                 "<S> missing required 'd' attribute",
             )
         })?;
-        let t = opt_u64(s, "t")?;
+        let t = opt_u64(&s, "t")?;
         let r = match s.attr("r") {
             Some(v) => v.trim().parse::<i64>().map_err(|_| {
                 Error::at_line(
@@ -828,23 +889,32 @@ fn parse_segment_timeline(el: &XmlElement) -> Result<SegmentTimeline> {
     Ok(SegmentTimeline { entries })
 }
 
-fn parse_segment_list(el: &XmlElement) -> Result<SegmentList> {
-    let initialization = el
-        .child("Initialization")
-        .and_then(|i| i.attr("sourceURL").map(str::to_string));
-    let segment_urls = el
-        .children_named("SegmentURL")
-        .map(|su| SegmentUrl {
-            media: su.attr("media").map(str::to_string),
-            media_range: su.attr("mediaRange").map(str::to_string),
-            index: su.attr("index").map(str::to_string),
-            index_range: su.attr("indexRange").map(str::to_string),
-        })
-        .collect();
+fn parse_segment_list(el: XmlElement) -> Result<SegmentList> {
+    let timescale = opt_u64(&el, "timescale")?;
+    let duration = opt_u64(&el, "duration")?;
+    let start_number = opt_u64(&el, "startNumber")?;
+    let mut initialization = None;
+    let mut segment_urls = Vec::new();
+    for mut child in el.children {
+        match child.local_name() {
+            "Initialization" if initialization.is_none() => {
+                initialization = take_attr(&mut child, "sourceURL");
+            }
+            "SegmentURL" => {
+                segment_urls.push(SegmentUrl {
+                    media: take_attr(&mut child, "media"),
+                    media_range: take_attr(&mut child, "mediaRange"),
+                    index: take_attr(&mut child, "index"),
+                    index_range: take_attr(&mut child, "indexRange"),
+                });
+            }
+            _ => {}
+        }
+    }
     Ok(SegmentList {
-        timescale: opt_u64(el, "timescale")?,
-        duration: opt_u64(el, "duration")?,
-        start_number: opt_u64(el, "startNumber")?,
+        timescale,
+        duration,
+        start_number,
         initialization,
         segment_urls,
     })
@@ -981,6 +1051,63 @@ mod tests {
         assert_eq!(
             parsed.periods[0].adaptation_sets[0].representations[0].width,
             Some(1280)
+        );
+    }
+
+    #[test]
+    fn url_template_edge_cases() {
+        let vars = SegmentUrlVars {
+            representation_id: "v1",
+            number: 7,
+            time: 1000,
+            bandwidth: 500_000,
+            sub_number: 2,
+        };
+        assert_eq!(
+            expand_segment_url("seg-$Number%05d$-$$.m4s", vars).unwrap(),
+            "seg-00007-$.m4s"
+        );
+        assert_eq!(expand_segment_url("$Number%5d$", vars).unwrap(), "    7");
+        assert_eq!(expand_segment_url("$$", vars).unwrap(), "$");
+        assert_eq!(
+            expand_segment_url("$Foo$", vars).unwrap_err().kind,
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(
+            expand_segment_url("$Number", vars).unwrap_err().kind,
+            ErrorKind::Syntax
+        );
+        assert_eq!(
+            expand_segment_url("$Number%999d$", vars).unwrap_err().kind,
+            ErrorKind::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn segment_timeline_anti_oom_and_negative_repeat() {
+        let neg = SegmentTimeline {
+            entries: vec![SegmentTimelineEntry {
+                t: Some(0),
+                d: 2000,
+                r: -1,
+            }],
+        };
+        assert_eq!(
+            expand_timeline(&neg, 16).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(neg.explicit_segment_count(), None);
+
+        let huge = SegmentTimeline {
+            entries: vec![SegmentTimelineEntry {
+                t: Some(0),
+                d: 2000,
+                r: i64::MAX,
+            }],
+        };
+        assert_eq!(
+            expand_timeline(&huge, 64).unwrap_err().kind,
+            ErrorKind::LimitExceeded
         );
     }
 }
