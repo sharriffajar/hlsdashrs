@@ -1,0 +1,10 @@
+[package]
+name = "hlsdashrs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Safe high-level Rust API for HLS and DASH playlist/manifest parsing, validation, and packaging."
+
+[dependencies]
+hlsdashrs-core = { path = "../hlsdashrs-core" }

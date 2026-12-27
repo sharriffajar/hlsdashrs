@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>hlsdashrs - HLS &amp; DASH Manifest Inspector</title>
+  <style>
+    :root {
+      --bg: #070709;
+      --panel: #101116;
+      --border: #22252f;
+      --text: #e6e8ee;
+      --muted: #8b92a5;
+      --accent: #4f9cf9;
+      --ok: #34d399;
+      --warn: #f59e0b;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: 0.02em; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #132844; border-color: var(--accent); color: #dcebff; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .card h2 {
+      margin: 0 0 10px 0;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    textarea {
+      width: 100%;
+      height: 320px;
+      background: #0a0b0e;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    .kv {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .stat {
+      background: #0a0b0e;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+    }
+    .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .stat .val { font-size: 16px; font-weight: 600; margin-top: 2px; }
+    pre {
+      margin: 0;
+      background: #0a0b0e;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 220px;
+      color: #c8d0e0;
+    }
+    .issue { padding: 6px 8px; border-radius: 4px; margin-bottom: 6px; font-size: 12px; }
+    .issue.error { background: rgba(248,113,113,0.12); color: var(--err); }
+    .issue.warning { background: rgba(245,158,11,0.12); color: var(--warn); }
+    .ok { color: var(--ok); font-size: 13px; }
+    .status { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>hlsdashrs Inspector</h1>
+      <div class="sub">Zero-dependency Rust + WASM HLS (RFC 8216) &amp; DASH (ISO/IEC 23009-1) Validator</div>
+    </header>
+
+    <div class="toolbar">
+      <button id="btnMaster">Sample: HLS Master</button>
+      <button id="btnMedia">Sample: HLS Media</button>
+      <button id="btnLlHls">Sample: LL-HLS</button>
+      <button id="btnDash">Sample: DASH MPD</button>
+      <button id="btnInspect" class="primary">Inspect &amp; Validate</button>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Manifest Input</h2>
+        <textarea id="input" spellcheck="false"></textarea>
+        <div class="status" id="wasmStatus">Loading hlsdashrs_web.wasm...</div>
+      </div>
+
+      <div class="card">
+        <h2>Summary &amp; Validation</h2>
+        <div class="kv">
+          <div class="stat"><div class="label">Format</div><div class="val" id="sFormat">-</div></div>
+          <div class="stat"><div class="label">Mode</div><div class="val" id="sMode">-</div></div>
+          <div class="stat"><div class="label">Duration</div><div class="val" id="sDur">-</div></div>
+          <div class="stat"><div class="label">Variants / Reps</div><div class="val" id="sVar">-</div></div>
+          <div class="stat"><div class="label">Segments</div><div class="val" id="sSeg">-</div></div>
+          <div class="stat"><div class="label">Target / Buffer</div><div class="val" id="sTarget">-</div></div>
+        </div>
+        <div id="issues"></div>
+        <h2 style="margin-top:12px;">Canonical Output</h2>
+        <pre id="canonical"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const SAMPLES = {
+      master: `#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English, Stereo",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,FRAME-RATE=30.000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="aac"
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,FRAME-RATE=30.000,CODECS="avc1.42e01e,mp4a.40.2",AUDIO="aac"
+360p.m3u8
+`,
+      media: `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXTINF:4.000000,
+seg_000.ts
+#EXTINF:4.000000,
+seg_001.ts
+#EXTINF:2.000000,
+seg_002.ts
+#EXT-X-ENDLIST
+`,
+      llhls: `#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:4
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.0
+#EXT-X-PART-INF:PART-TARGET=0.50000
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-PART:DURATION=0.50000,URI="seg0.0.m4s",INDEPENDENT=YES
+#EXT-X-PART:DURATION=0.50000,URI="seg0.1.m4s"
+#EXTINF:1.000000,
+seg0.m4s
+`,
+      dash: `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S" minBufferTime="PT2S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" segmentAlignment="true">
+      <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="init-$RepresentationID$.m4s" media="chunk-$RepresentationID$-$Number%05d$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="4000" r="2" />
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1200000" codecs="avc1.64001f" width="1280" height="720" />
+    </AdaptationSet>
+  </Period>
+</MPD>
+`
+    };
+
+    let wasm = null;
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    function readResult() {
+      const ptr = wasm.result_ptr();
+      const len = wasm.result_len();
+      return dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+    }
+
+    function callWithString(fn, text) {
+      const bytes = enc.encode(text);
+      const ptr = wasm.alloc(bytes.length);
+      new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+      const rc = fn(ptr, bytes.length);
+      wasm.dealloc(ptr, bytes.length);
+      return { rc, out: readResult() };
+    }
+
+    function inspect() {
+      if (!wasm) return;
+      const text = document.getElementById('input').value;
+      const { rc, out } = callWithString(wasm.inspect_manifest_json, text);
+      const issuesEl = document.getElementById('issues');
+      issuesEl.innerHTML = '';
+
+      if (rc !== 0) {
+        const err = JSON.parse(out);
+        document.getElementById('sFormat').textContent = 'ERR';
+        document.getElementById('sMode').textContent = err.kind || '-';
+        document.getElementById('sDur').textContent = '-';
+        document.getElementById('sVar').textContent = '-';
+        document.getElementById('sSeg').textContent = '-';
+        document.getElementById('sTarget').textContent = '-';
+        const div = document.createElement('div');
+        div.className = 'issue error';
+        div.textContent = err.error;
+        issuesEl.appendChild(div);
+        document.getElementById('canonical').textContent = '';
+        return;
+      }
+
+      const s = JSON.parse(out);
+      document.getElementById('sFormat').textContent = s.format;
+      document.getElementById('sMode').textContent = s.is_master ? 'Master' : (s.is_live ? 'Live' : 'VOD');
+      document.getElementById('sDur').textContent = s.total_duration.toFixed(2) + 's';
+      document.getElementById('sVar').textContent = String(s.variant_count);
+      document.getElementById('sSeg').textContent = String(s.segment_count);
+      document.getElementById('sTarget').textContent = s.target_duration == null ? '-' : s.target_duration.toFixed(2) + 's';
+
+      if (!s.issues || s.issues.length === 0) {
+        const ok = document.createElement('div');
+        ok.className = 'ok';
+        ok.textContent = 'Valid manifest: 0 errors, 0 warnings.';
+        issuesEl.appendChild(ok);
+      } else {
+        for (const it of s.issues) {
+          const div = document.createElement('div');
+          div.className = 'issue ' + it.severity;
+          const loc = it.line ? ' (line ' + it.line + ')' : '';
+          div.textContent = '[' + it.code + ']' + loc + ' ' + it.message;
+          issuesEl.appendChild(div);
+        }
+      }
+
+      const emitted = callWithString(wasm.emit_canonical, text);
+      document.getElementById('canonical').textContent = emitted.out;
+    }
+
+    async function boot() {
+      try {
+        const resp = await fetch('./hlsdashrs_web.wasm');
+        const buf = await resp.arrayBuffer();
+        const mod = await WebAssembly.instantiate(buf, {});
+        wasm = mod.instance.exports;
+        document.getElementById('wasmStatus').textContent = 'WASM ready (' + buf.byteLength + ' bytes).';
+        document.getElementById('input').value = SAMPLES.dash;
+        inspect();
+      } catch (e) {
+        document.getElementById('wasmStatus').textContent = 'Failed to load WASM: ' + e;
+      }
+    }
+
+    document.getElementById('btnMaster').onclick = () => { document.getElementById('input').value = SAMPLES.master; inspect(); };
+    document.getElementById('btnMedia').onclick = () => { document.getElementById('input').value = SAMPLES.media; inspect(); };
+    document.getElementById('btnLlHls').onclick = () => { document.getElementById('input').value = SAMPLES.llhls; inspect(); };
+    document.getElementById('btnDash').onclick = () => { document.getElementById('input').value = SAMPLES.dash; inspect(); };
+    document.getElementById('btnInspect').onclick = inspect;
+    boot();
+  </script>
+</body>
+</html>

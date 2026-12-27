@@ -1,0 +1,14 @@
+[package]
+name = "hlsdashrs-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Locked C ABI shared library (libhlsdashrs.so.0) for hlsdashrs."
+
+[lib]
+name = "hlsdashrs"
+crate-type = ["cdylib"]
+
+[dependencies]
+hlsdashrs = { path = "../hlsdashrs" }

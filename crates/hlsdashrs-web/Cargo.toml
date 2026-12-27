@@ -1,0 +1,13 @@
+[package]
+name = "hlsdashrs-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal wasm32-unknown-unknown HLS/DASH manifest inspector and validator."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hlsdashrs = { path = "../hlsdashrs" }

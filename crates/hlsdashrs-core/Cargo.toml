@@ -1,0 +1,9 @@
+[package]
+name = "hlsdashrs-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean-room, zero-dependency pure-Rust HLS (RFC 8216) and DASH (ISO/IEC 23009-1) playlist/manifest parser, validator, and packager."
+
+[dependencies]

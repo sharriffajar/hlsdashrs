@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hlsdashrs-core",
+    "crates/hlsdashrs",
+    "crates/hlsdashrs-capi",
+    "crates/hlsdashrs-diff-test",
+    "crates/hlsdashrs-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/hlsdashrs"
+authors = ["hlsdashrs contributors"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

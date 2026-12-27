@@ -1,0 +1,10 @@
+[package]
+name = "hlsdashrs-diff-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Real-corpus parity harness comparing hlsdashrs against local ffmpeg/ffprobe 6.1.1."
+
+[dependencies]
+hlsdashrs = { path = "../hlsdashrs" }
